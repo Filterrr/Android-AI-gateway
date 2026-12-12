@@ -27,23 +27,49 @@ jobs:
         with:
           gradle-version: 'wrapper'
 
-      - name: 还原 release keystore
+      # fork 可能没有配 release 签名密钥（本仓库就没有）。这里不能直接 base64 -d 空串：
+      # 那会得到一个 0 字节 keystore，keytool 报 "Tag number over 30 is not supported"，
+      # 错误信息完全指不到「缺 secret」这个真因。
+      # 有 secret 就用正式密钥；没有就用一次性 CI 密钥签名，只供实机验证构建。
+      # 两者产物路径一致（app-release.apk），后面步骤不用分叉。
+      - name: 准备签名密钥
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.keystore"
-
-      - name: 生成 keystore.properties
-        env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.keystore"
+            STORE_FILE="$GITHUB_WORKSPACE/release.keystore"
+            SIGNING_KIND="正式签名密钥"
+          else
+            STORE_FILE="$GITHUB_WORKSPACE/ci-test.keystore"
+            keytool -genkeypair -noprompt -keystore "$STORE_FILE" -storetype PKCS12 \
+              -alias ci-test -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass android -keypass android \
+              -dname "CN=ai-gateway CI,O=ci,C=CN"
+            KEYSTORE_PASSWORD=android
+            KEY_ALIAS=ci-test
+            KEY_PASSWORD=android
+            SIGNING_KIND="CI 临时测试密钥（未配置正式密钥）"
+          fi
           cat > keystore.properties <<EOF
-          storeFile=$GITHUB_WORKSPACE/release.keystore
+          storeFile=$STORE_FILE
           storePassword=$KEYSTORE_PASSWORD
           keyAlias=$KEY_ALIAS
           keyPassword=$KEY_PASSWORD
           EOF
+          echo "签名方式：$SIGNING_KIND"
+          {
+            echo "### 构建签名"
+            echo ""
+            echo "- $SIGNING_KIND"
+            if [ -z "$KEYSTORE_BASE64" ]; then
+              echo "- ⚠️ 这个 APK **不能覆盖安装正式版**（签名不同），只用于验证构建与实机试跑。"
+              echo "- 正式发版请走 \`android-release.yml\`，并先在 Settings → Secrets 配好 KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: 单元测试
         run: gradle :core:test :app:testReleaseUnitTest --console=plain
