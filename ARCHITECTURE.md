@@ -104,19 +104,21 @@
 2. **对话模型代转写**：Antigravity / Loomy 把音频作为 `input_audio` part 发给模型，让它逐字复述。
    质量不如 ASR（长音频会漏字、专名易错），且**只在模型目录真的声明了音频输入时**才允许：
    - Antigravity：`fetchAvailableModels` 里的 `inputModalities`（兼容 `supportedInputModalities` / `input_modalities`）含 audio → `ProviderModel.extra["audio"]="1"`
-   - Loomy：`modalities.input` 含 audio → 同上
+   - Loomy：`modalities.input` 或 2.0 扁平 `input_modalities` 含 audio → 同上
 
 铁律：**目录没声明音频能力就不得硬塞给文本模型**。模型会静默丢掉音频并回一段与录音无关的文本，
 那是凭空编造。`audioCandidateRoutes` 里有原生端点的供应商排在前面，不指定 model 时不会被悄悄导向差链路。
 | `provider/antigravity/` | Google Antigravity（Gemini 协议）| **凭证策略见下文第 5 节，严禁回退**；额度查询完全对接 CLIProxyAPI |
 | `provider/codebuddy/` | 腾讯 WorkBuddy（国内 copilot.tencent.com / 国际 workbuddy.ai）| 上游拒绝非流式，必须 stream:true |
 | `provider/trae/` | 字节 Trae SOLO 通道（最重的协议转换）| |
-| `provider/loomy/` | 讯飞 Loomy（HTTP 200 + 业务码陷阱）| 模型目录 `modalities.input` 的 audio 位要采集，转写靠它路由 |
+| `provider/loomy/` | 讯飞 Loomy（HTTP 200 + 业务码陷阱）| 模型目录 `modalities.input`/扁平 `input_modalities` 的 audio 位要采集，转写靠它路由；2.0 起对话须带 `X-Loomy-Client` 等身份头与 `charset=utf-8` |
 | `provider/raccoon/` | 商汤小浣熊（`xiaohuanxiong.com`，web 通道，网页回调登录）| OpenAI 结构包在 `data` 里、`delta` 是字符串；字段用标准名（v2 是 LiteLLM 层，`max_new_tokens` 会被 500 拒）；有积分余额接口 |
 | `provider/custom/` | 任意 OpenAI 兼容中转站 | 一个 key = 一个账号 |
-| `store/KeyValueStore.kt` | 存储抽象（App 侧用 EncryptedSharedPreferences 实现） | |
+| `store/KeyValueStore.kt` | 存储抽象（App 侧用 EncryptedSharedPreferences 实现）；`flush()` 默认空实现，供合并提交型存储强刷 | |
+| `store/BatchedKeyValueStore.kt` | 把 `logs/`、`usage/`、`clientkey/` 写入合并后交后台线程提交；凭证/设置/登录态仍同步落盘 | **读己所写**（未提交值先查内存）、**不丢写**（提交成功才按值摘除）、提交失败留待下轮不重试风暴；代价是提交窗口内的数据只存在内存里，靠 `flush()` 兜底 |
+| `store/SplitKeyValueStore.kt` | 按前缀把键路由到不同存储：日志与用量独立成文件，凭证/设置留主文件 | 每个加密文件每次提交都整份重写，日志与凭证同文件会让改一条设置也背上重写几 MB；`migrateLegacy()` 幂等搬运旧数据，标记固定在兜底存储 |
 | `security/` | `SecuritySettings`（脱敏/限速开关）、`RequestSanitizer`（system 提示词零宽字符脱敏 + 出网取证）、`AccountRateLimiter`（账号级最小间隔 + 抖动） | 只改 system 消息，不碰 user 输入 |
-| `usage/` | `CallLogStore`（调用记录，每条一键；超出 8K 摘要的完整原文溢出到缓存目录供详情页回读）、`RequestLog`（环形运行日志，容量可运行期调整）、`StorageAudit`（按前缀统计占用） | 记录有容量淘汰与保留天数清理；溢出文件随删除/清空/过期清理/截断一并回收；**请求与尝试分层计量**（`tries`/`retried` 是一次请求内的尝试数，不是请求数） |
+| `usage/` | `CallLogStore`（调用记录，每条一键；超出 8K 摘要的完整原文溢出到缓存目录供详情页回读；`clearFullText()` 只清原文副本、保留记录）、`RequestLog`（环形运行日志，容量可运行期调整）、`StorageAudit`（按前缀统计占用，**并统计注入的缓存目录**） | 记录有容量淘汰与保留天数清理；溢出文件随删除/清空/过期清理/截断一并回收；**占用大头往往在文件系统而非键值存储**（更新包、溢出原文、崩溃日志），只算键值会让界面数字与系统「应用信息」差一个量级；`clearCaches()` 只清可清理项，凭证与调用记录不受影响；**请求与尝试分层计量**（`tries`/`retried` 是一次请求内的尝试数，不是请求数） |
 | `util/` | `CappedStringBuilder`（边收边截）、`CountFormat`、`JsonAccess`、`TimeWindow` | |
 | `update/` | `UpdateRepository`（Release JSON 解析，多线路竞争取先到）、`MirrorSpeedTest`（Range 探测 512KB 测带宽）、`ApkDownloader`（HEAD 取长度后分段并发下载，单段续传+重试）、`UpdateSources`（直连 + 4 条国内镜像的映射表） | 只登记实测支持 `206` 的镜像；镜像请求绕开用户代理（国内入口），直连尊重代理设置；任一线路失败只是少一个候选 |
 
@@ -124,16 +126,27 @@
 
 | 文件 | 职责 |
 |---|---|
-| `AiGatewayApp.kt` | Application：构造引擎（单例）+ 通知渠道 |
+| `AiGatewayApp.kt` | Application：构造引擎（单例）+ 通知渠道；`openStore()` 组装 `SplitKeyValueStore` + `BatchedKeyValueStore` 并执行一次旧数据迁移 |
 | `service/GatewayService.kt` | 前台服务：`startForeground` 必须在 `onStartCommand` 第一行（系统超时 5s 强杀），START_NOT_STICKY 不自重建（自重建是灰色软件检测特征），WakeLock+WifiLock |
 | `service/GatewayTileService.kt` | 控制中心磁贴开关 |
 | `service/FloatingKeepAlive.kt` | 可选的「悬浮窗保活」：`TYPE_APPLICATION_OVERLAY` 小悬浮标签（可拖动、点按回应用），由前台服务按开关启停 |
-| `data/EncryptedKeyValueStore.kt` | 写操作用 `commit()`（同步）而非 `apply()`——换 token 后必须立刻可读 |
+| `data/EncryptedKeyValueStore.kt` | 写操作用 `commit()`（同步）而非 `apply()`——换 token 后必须立刻可读；`fileName` 参数化以开出主文件（`aigw.store`）与日志文件（`aigw.logs`）两个加密库 |
 | `data/ApkInstaller.kt` | 应用内更新安装：校验安装包版本、「安装未知应用」权限引导、FileProvider 交付系统安装器 |
 | `ui/ModelsScreen.kt` | 模型列表：点击复制、Q弹测速按钮 |
 | `ui/ResilienceScreen.kt` | 并发与容错设置页：并发闸门参数、重试退避、熔断器（每个对话框一个参数组） |
 | `ui/LogsScreen.kt` | 记录页：调用记录（详情可展开全文、大文本折叠）+ 请求日志（级别过滤/清空/容量设置在标签旁） |
 | `ui/Motion.kt` | 全局动效参数与Modifier |
+| `ui/theme/Theme.kt` | 主题入口 `AiGatewayTheme`：明暗模式、动态取色、界面风格分流 |
+| `ui/theme/Appearance.kt` | 外观令牌：`ThemeMode`、`UiStyle`、`AppColors`、`LocalAppColors`、`LocalUiStyle` |
+| `ui/theme/MiuixStyle.kt` | Miuix（HyperOS）风格：把 miuix 组件库配色/形状映射成 Material3 令牌 |
+
+**界面风格（`UiStyle`）**：主题设置页可切「默认」（自建黑金编辑排版）与「Miuix」（小米 HyperOS）。
+两套风格共用全部页面与公共组件，差异只在主题令牌与 `ui/Components.kt` 里的分流：
+`AiGatewayTheme` 在 Miuix 下额外包一层 `top.yukonga.miuix.kmp.theme.MiuixTheme`，并把 HyperOS 配色同时映射成
+Material3 `ColorScheme`（页面取浅灰 `surface`、卡片取白色 `surfaceContainer`），因此四百多处现有 `colorScheme.xxx`
+不用改就跟着换色。Miuix 下强调色固定 HyperOS 蓝（忽略自定义金色与动态取色），
+`PageScaffold` 页头去掉金色下划线、`SectionCard` 换成无描边分组卡、`AppSwitch` 换成胶囊开关、
+底栏换成 miuix `NavigationBar`，悬浮玻璃栏只属于默认风格。新增页面只需用公共组件，两套风格自动都成立。
 
 #### 模型目录流式加载（UI 交接要点）
 
@@ -170,6 +183,7 @@ clientkey/usage|window|cycle/...   # 密钥用量台账与限额窗口
 settings/provider/<id>.json        # 供应商设置（含 region 等 option）
 settings/proxy.json                # 代理配置（多套）与分流白名单
 settings/custom.json               # 自定义供应商配置
+settings/appearance.*              # 外观：明暗模式、动态取色、底色/金色 Hex、悬浮底栏、界面风格（uiStyle）
 call/...                           # 调用日志
 ```
 

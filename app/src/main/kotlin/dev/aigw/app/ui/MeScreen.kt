@@ -11,7 +11,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -48,10 +47,12 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.sp
+import dev.aigw.app.data.CrashReporter
 import dev.aigw.app.ui.theme.DeepInk
 import dev.aigw.app.ui.theme.LocalAppColors
-import dev.aigw.app.ui.theme.formatHex
 import dev.aigw.core.usage.StorageAudit
+import dev.aigw.core.usage.StorageEntry
+import dev.aigw.core.usage.StorageReport
 import dev.aigw.core.usage.UsageStats
 import dev.aigw.core.usage.formatMicroUsd
 import dev.aigw.core.util.startOfDay
@@ -121,8 +122,12 @@ fun MeScreen(state: AppUiState, viewModel: AppViewModel, open: (SubPage) -> Unit
             EditorialRow(
                 "02.2",
                 "安全防护 · SECURITY",
-                "反审核脱敏与账号限速",
-                if (state.security.sanitizeEnabled) "脱敏开启" else "脱敏关闭",
+                "风控提示词替换、反审核脱敏与账号限速",
+                when {
+                    state.security.promptRewriteEnabled -> "提示词替换开启"
+                    state.security.sanitizeEnabled -> "脱敏开启"
+                    else -> "全部关闭"
+                },
             ) { open(SubPage.SecurityProtection) }
             EditorialRow(
                 "02.3",
@@ -192,6 +197,12 @@ fun MeScreen(state: AppUiState, viewModel: AppViewModel, open: (SubPage) -> Unit
                 "模型别名、system 追加与思考标签",
                 rewriteSummary(state.middleware),
             ) { open(SubPage.RequestRewrite) }
+            EditorialRow(
+                "02.14",
+                "崩溃日志 · CRASH",
+                "异常退出时的堆栈记录",
+                crashSummary(),
+            ) { open(SubPage.CrashLog) }
         }
 
         EditorialGroupHeader("03", "架构关于 · ABOUT THE ENGINE")
@@ -240,7 +251,7 @@ fun MeScreen(state: AppUiState, viewModel: AppViewModel, open: (SubPage) -> Unit
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Switch(
+            AppSwitch(
                 checked = state.autoCheckUpdate,
                 onCheckedChange = { viewModel.setAutoCheckUpdate(it) },
             )
@@ -326,21 +337,24 @@ private fun EditorialSwitchRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Switch(checked = checked, onCheckedChange = onCheckedChange)
+            AppSwitch(checked = checked, onCheckedChange = onCheckedChange)
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
 }
 
-/** 外观主题条目的元信息：当前模式 + 是否自定义金色。 */
+/** 外观主题条目的元信息：当前风格 + 明暗模式。 */
 private fun appearanceMeta(state: AppUiState): String {
     val mode = when (state.themeMode) {
         dev.aigw.app.ui.theme.ThemeMode.Light -> "浅色"
         dev.aigw.app.ui.theme.ThemeMode.Dark -> "深色"
         dev.aigw.app.ui.theme.ThemeMode.System -> "自动"
     }
-    val customGold = formatHex(state.goldStart) != "#D4A843" || formatHex(state.goldEnd) != "#B88A20"
-    return mode + " · " + (if (customGold) formatHex(state.goldStart) else "默认金")
+    val style = when (state.uiStyle) {
+        dev.aigw.app.ui.theme.UiStyle.Miuix -> "Miuix"
+        dev.aigw.app.ui.theme.UiStyle.Default -> "默认"
+    }
+    return style + " · " + mode
 }
 
 private fun appVersion(context: android.content.Context): String = runCatching {
@@ -430,10 +444,141 @@ fun UsageScreen(state: AppUiState, viewModel: AppViewModel, onBack: () -> Unit) 
 
         SectionCard(enterIndex = 6) {
             SectionLabel("存储")
+            val report = state.storage
+            if (report == null) {
+                Text(
+                    text = "正在统计…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                StorageDetail(state, report, viewModel)
+            }
+        }
+    }
+}
+
+/**
+ * 存储明细与清理。
+ *
+ * 光报一个总量没有用——用户看到「应用占了 84MB」却无从下手。这里把占用拆到每一项，
+ * 并标注哪些是可安全删除的缓存，让「清什么」变成确定的选择。
+ */
+@Composable
+private fun StorageDetail(state: AppUiState, report: StorageReport, viewModel: AppViewModel) {
+    var confirmCaches by remember { mutableStateOf(false) }
+    var confirmCalls by remember { mutableStateOf(false) }
+
+    Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = StorageAudit.formatSize(report.totalBytes),
+            style = MaterialTheme.typography.headlineSmall.copy(fontFamily = FontFamily.Monospace),
+            fontWeight = FontWeight.Light,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            text = "应用当前占用",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(bottom = 3.dp),
+        )
+    }
+
+    Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        report.entries.forEachIndexed { index, entry ->
+            if (index > 0) {
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                    modifier = Modifier.padding(vertical = 9.dp),
+                )
+            }
+            StorageEntryRow(entry)
+        }
+    }
+
+    if (report.clearableBytes > 0) {
+        OutlineActionButton(
+            text = "清理缓存 · ${StorageAudit.formatSize(report.clearableBytes)}",
+            modifier = Modifier.padding(top = 14.dp),
+            onClick = { confirmCaches = true },
+        )
+    }
+    OutlineActionButton(
+        text = "清空调用记录",
+        modifier = Modifier.padding(top = if (report.clearableBytes > 0) 8.dp else 14.dp),
+        onClick = { confirmCalls = true },
+    )
+
+    if (confirmCaches) {
+        ConfirmDestructiveDialog(
+            title = "清理缓存？",
+            body = "将删除下载的更新包、崩溃日志与调用记录的完整原文副本，" +
+                "释放约 ${StorageAudit.formatSize(report.clearableBytes)}。" +
+                "调用记录列表、用量统计与账号不受影响。",
+            confirmText = "清理",
+            onConfirm = { viewModel.clearCaches() },
+            onDismiss = { confirmCaches = false },
+        )
+    }
+    if (confirmCalls) {
+        ConfirmDestructiveDialog(
+            title = "清空全部调用记录？",
+            body = "将删除本机保存的 ${state.storedCalls} 条调用记录（含完整原文），不可恢复。",
+            confirmText = "清空",
+            onConfirm = { viewModel.clearCalls() },
+            onDismiss = { confirmCalls = false },
+        )
+    }
+}
+
+/** 一条占用明细：左对齐名称 + 说明，右对齐体积与条数。 */
+@Composable
+private fun StorageEntryRow(entry: StorageEntry) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = entry.name,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                // 「可清理」只是提示「删了不影响功能」，不是警告，所以不用高亮色
+                if (entry.clearable) {
+                    Text(
+                        text = "可清理",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .clip(MaterialTheme.shapes.small)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
+            if (entry.detail.isNotEmpty()) {
+                Text(
+                    text = entry.detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Text(
+            text = StorageAudit.formatSize(entry.bytes),
+            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+        )
+        if (entry.items > 0) {
             Text(
-                text = "调用记录 ${state.storedCalls} 条，占用约 ${StorageAudit.formatSize(state.storage?.totalChars ?: 0L)}",
-                style = MaterialTheme.typography.bodySmall,
+                text = "${entry.items} 项",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
             )
         }
     }
@@ -732,4 +877,12 @@ private fun rewriteSummary(settings: dev.aigw.core.gateway.MiddlewareSettings): 
         if (settings.stripThinkTags) add("清理思考标签")
     }
     return if (parts.isEmpty()) "未启用" else parts.joinToString("、")
+}
+
+/** 崩溃日志摘要：没记录时不提「0 份」，免得以为是功能坏了。 */
+@Composable
+private fun crashSummary(): String {
+    val context = LocalContext.current
+    val count = remember { CrashReporter.list(context).size }
+    return if (count == 0) "无记录" else "$count 份"
 }
