@@ -30,7 +30,7 @@ import dev.aigw.core.pool.AccountStatus
  *
  * 登录页推荐 `https://www.dumate.cn/app`（会自动跳百度云 SSO）。
  */
-class DumateUi : ProviderUi {
+object DumateUi : ProviderUi {
 
     override val id: String = "dumate"
 

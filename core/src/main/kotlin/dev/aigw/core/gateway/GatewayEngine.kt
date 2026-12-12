@@ -1637,17 +1637,21 @@ class GatewayEngine(
     /**
      * 同步刷新快照。
      *
-     * 全部供应商都失败时保留旧快照：拿空列表盖掉上一次的好数据，客户端会以为模型全没了。
-     * 「所有供应商都正常返回、只是确实一个模型都没有」（例如都未登录）不算失败，照常写入。
+     * 保留粒度是**按供应商**，不是整轮：本轮没交结果的供应商沿用上一次快照里它的条目。
+     * 原来只看「整轮结果是否为空」，可内置供应商在未登录时也会返回兜底目录，整轮永远不空，
+     * 于是某一家抽风时它的模型就被静默摘掉——客户端（Cline / Cherry Studio）会当成上游删了模型，
+     * 把用户选中的模型改掉，下一次请求才报「模型不存在」。
+     * 「供应商正常返回、只是确实一个模型都没有」（例如未登录）不算失败，不沿用旧条目。
      */
     private fun refreshModelsSnapshot(): List<RoutedModel> {
         val catalog = modelsStreaming(totalTimeoutSeconds = MODELS_HTTP_BUDGET_SECONDS) { }
-        val previous = modelsSnapshot
-        val keepPrevious = catalog.models.isEmpty() && catalog.failures.isNotEmpty() && previous != null
-        if (keepPrevious) {
-            logWarn("模型目录全部拉取失败，保留上次快照（${catalog.failures.size} 家：${catalog.failures.keys}）")
+        val previous = modelsSnapshot.orEmpty()
+        val answered = catalog.models.map { it.providerId }.toSet()
+        val carried = previous.filter { it.providerId in catalog.failures && it.providerId !in answered }
+        if (carried.isNotEmpty()) {
+            logWarn("模型目录部分拉取失败，沿用上次快照（${carried.map { it.providerId }.distinct().joinToString()}）")
         }
-        val fresh = if (keepPrevious) previous else catalog.models
+        val fresh = catalog.models + carried
         modelsSnapshot = fresh
         modelsSnapshotAt = now()
         return fresh
